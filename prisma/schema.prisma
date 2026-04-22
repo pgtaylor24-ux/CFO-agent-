@@ -1,0 +1,644 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ADMIN
+  VA
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUOTE_SENT
+  FOLLOW_UP
+  WON
+  LOST
+  INACTIVE
+}
+
+enum LeadSource {
+  MANUAL
+  REFERRAL
+  GOOGLE
+  FACEBOOK
+  WEBSITE
+  OTHER
+}
+
+enum ServiceType {
+  LAND_CLEARING
+  GRADING
+  EXCAVATION
+  HAULING
+  SITE_PREP
+  DEMO
+  DRAINAGE
+  OTHER
+}
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  VIEWED
+  ACCEPTED
+  DECLINED
+  EXPIRED
+}
+
+enum JobStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  ON_HOLD
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PARTIAL
+  PAID
+  OVERDUE
+  VOID
+}
+
+enum FollowUpStatus {
+  ACTIVE
+  PAUSED
+  STOPPED
+  COMPLETED
+}
+
+enum FollowUpStopReason {
+  REPLY_RECEIVED
+  OPT_OUT
+  BOOKED
+  MANUAL_STOP
+  MAX_ATTEMPTS
+  LEAD_LOST
+}
+
+enum EmailDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  STATUS_CHANGE
+  EMAIL_SENT
+  EMAIL_RECEIVED
+  FOLLOW_UP_TRIGGERED
+  FOLLOW_UP_STOPPED
+  PAYMENT_RECEIVED
+  WORKER_RUN
+}
+
+enum DocumentType {
+  QUOTE_FILE
+  CONTRACT
+  RECEIPT
+  PHOTO
+  INVOICE
+  OTHER
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// USER
+// ─────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id             String   @id @default(cuid())
+  supabaseUserId String   @unique
+  email          String   @unique
+  name           String
+  role           UserRole @default(ADMIN)
+  avatarUrl      String?
+
+  // Google OAuth tokens (encrypted at rest via app logic)
+  googleAccessToken  String?
+  googleRefreshToken String?
+  googleTokenExpiry  DateTime?
+  gmailWatchExpiry   DateTime?
+  gmailHistoryId     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  leads       Lead[]
+  auditLogs   AuditLog[]
+  memoryNotes MemoryNote[]
+
+  @@map("users")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LEAD
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Lead {
+  id          String      @id @default(cuid())
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  city        String?
+  state       String       @default("TX")
+  zip         String?
+  serviceType ServiceType
+  status      LeadStatus   @default(NEW)
+  source      LeadSource   @default(MANUAL)
+  notes       String?
+  urgency     Int          @default(3) // 1=hot 2=warm 3=normal 5=cold
+  acreage     Float?
+  budget      Float?
+
+  assignedToId String?
+  assignedTo   User?   @relation(fields: [assignedToId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  quotes        Quote[]
+  jobs          Job[]
+  emailThreads  EmailThread[]
+  followUps     FollowUpSequence[]
+  timeline      TimelineEvent[]
+  documents     Document[]
+  memoryNotes   MemoryNote[]
+  contacts      Contact[]
+
+  @@index([status])
+  @@index([email])
+  @@map("leads")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONTACT (additional contacts per lead)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Contact {
+  id    String  @id @default(cuid())
+  name  String
+  email String?
+  phone String?
+  role  String? // e.g. "Property Owner", "Agent", "Spouse"
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@map("contacts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// QUOTE
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Quote {
+  id          String      @id @default(cuid())
+  quoteNumber String      @unique
+  status      QuoteStatus @default(DRAFT)
+  amount      Float
+  description String?
+  notes       String?
+  fileUrl     String?
+  driveFileId String?
+
+  sentAt     DateTime?
+  viewedAt   DateTime?
+  acceptedAt DateTime?
+  declinedAt DateTime?
+  expiresAt  DateTime?
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  jobId String? @unique
+  job   Job?    @relation(fields: [jobId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events       QuoteEvent[]
+  followUps    FollowUpSequence[]
+
+  @@index([leadId])
+  @@index([status])
+  @@map("quotes")
+}
+
+model QuoteEvent {
+  id          String @id @default(cuid())
+  type        String // SENT, VIEWED, ACCEPTED, DECLINED, EXPIRED, NOTE
+  description String?
+  metadata    Json?
+
+  quoteId String
+  quote   Quote  @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@map("quote_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// JOB
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Job {
+  id          String    @id @default(cuid())
+  jobNumber   String    @unique
+  title       String
+  status      JobStatus @default(SCHEDULED)
+  description String?
+  notes       String?
+
+  scheduledDate  DateTime?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  estimatedHours Float?
+  actualHours    Float?
+
+  crewSize    Int?
+  crewNotes   String?
+
+  // Financial summary (denormalized for speed)
+  contractAmount   Float   @default(0)
+  totalExpenses    Float   @default(0)
+  totalPaid        Float   @default(0)
+  remainingBalance Float   @default(0)
+  profitMargin     Float?
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id])
+
+  quote Quote?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  stages         JobStage[]
+  invoices       Invoice[]
+  expenses       Expense[]
+  calendarEvents CalendarEvent[]
+  documents      Document[]
+
+  @@index([status])
+  @@index([leadId])
+  @@map("jobs")
+}
+
+model JobStage {
+  id          String    @id @default(cuid())
+  name        String    // e.g. "Site Prep", "Clearing", "Grading", "Cleanup"
+  status      JobStatus @default(SCHEDULED)
+  sortOrder   Int       @default(0)
+  notes       String?
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  jobId String
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("job_stages")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// INVOICE & PAYMENT
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Invoice {
+  id            String        @id @default(cuid())
+  invoiceNumber String        @unique
+  status        InvoiceStatus @default(DRAFT)
+  amount        Float
+  paidAmount    Float         @default(0)
+  remainingBalance Float      @default(0)
+  dueDate       DateTime?
+  sentAt        DateTime?
+  paidAt        DateTime?
+  notes         String?
+
+  // Wave sync
+  waveInvoiceId String?
+  waveStatus    String?
+  waveSyncedAt  DateTime?
+
+  jobId String
+  job   Job    @relation(fields: [jobId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  payments Payment[]
+
+  @@index([jobId])
+  @@index([status])
+  @@map("invoices")
+}
+
+model Payment {
+  id            String    @id @default(cuid())
+  amount        Float
+  method        String?   // CASH, CHECK, CARD, TRANSFER, OTHER
+  reference     String?   // check number, transaction ID
+  paidAt        DateTime
+  notes         String?
+  wavePaymentId String?
+
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@map("payments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EXPENSE & RECEIPT
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Expense {
+  id          String  @id @default(cuid())
+  category    String  // FUEL, EQUIPMENT, LABOR, MATERIALS, DISPOSAL, SUBCONTRACTOR, OTHER
+  amount      Float
+  description String?
+  vendorName  String?
+  receiptUrl  String?
+  driveFileId String?
+  date        DateTime
+
+  jobId String?
+  job   Job?    @relation(fields: [jobId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([jobId])
+  @@map("expenses")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EMAIL THREAD & MESSAGES
+// ─────────────────────────────────────────────────────────────────────────────
+
+model EmailThread {
+  id              String  @id @default(cuid())
+  gmailThreadId   String  @unique
+  subject         String?
+  lastMessageAt   DateTime?
+  messageCount    Int      @default(0)
+  hasReply        Boolean  @default(false)
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages EmailMessage[]
+
+  @@index([leadId])
+  @@map("email_threads")
+}
+
+model EmailMessage {
+  id             String         @id @default(cuid())
+  gmailMessageId String         @unique
+  direction      EmailDirection
+  fromAddress    String
+  toAddress      String
+  subject        String?
+  bodyText       String?
+  bodyHtml       String?
+  receivedAt     DateTime
+  isRead         Boolean        @default(false)
+
+  threadId String
+  thread   EmailThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([threadId])
+  @@map("email_messages")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FOLLOW UP SEQUENCES
+// ─────────────────────────────────────────────────────────────────────────────
+
+model FollowUpSequence {
+  id          String         @id @default(cuid())
+  status      FollowUpStatus @default(ACTIVE)
+  attemptNumber Int          @default(0)
+  maxAttempts   Int          @default(3)
+  intervalHours Int          @default(24)
+  startedAt   DateTime       @default(now())
+  nextRunAt   DateTime?
+  stoppedAt   DateTime?
+  stopReason  FollowUpStopReason?
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id])
+
+  quoteId String?
+  quote   Quote?  @relation(fields: [quoteId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  logs FollowUpLog[]
+
+  @@index([status])
+  @@index([leadId])
+  @@index([nextRunAt])
+  @@map("follow_up_sequences")
+}
+
+model FollowUpLog {
+  id               String   @id @default(cuid())
+  attemptNumber    Int
+  generatedContent String?  // AI draft
+  sentContent      String?  // What was actually sent
+  status           String   // DRAFTED, SENT, FAILED, SKIPPED
+  sentAt           DateTime?
+  errorMessage     String?
+
+  sequenceId String
+  sequence   FollowUpSequence @relation(fields: [sequenceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@map("follow_up_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CALENDAR EVENTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model CalendarEvent {
+  id             String   @id @default(cuid())
+  googleEventId  String?  @unique
+  title          String
+  description    String?
+  startAt        DateTime
+  endAt          DateTime
+  location       String?
+  attendees      String[] // email list
+  status         String   @default("CONFIRMED") // CONFIRMED, CANCELLED, TENTATIVE
+
+  jobId String?
+  job   Job?    @relation(fields: [jobId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("calendar_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DOCUMENTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Document {
+  id          String       @id @default(cuid())
+  name        String
+  type        DocumentType @default(OTHER)
+  url         String?
+  driveFileId String?
+  driveFolderId String?
+  mimeType    String?
+  sizeBytes   Int?
+
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id])
+
+  jobId String?
+  job   Job?    @relation(fields: [jobId], references: [id])
+
+  uploadedAt DateTime @default(now())
+
+  @@index([leadId])
+  @@index([jobId])
+  @@map("documents")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TIMELINE EVENTS (unified activity stream per lead)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model TimelineEvent {
+  id          String  @id @default(cuid())
+  type        String  // LEAD_CREATED, QUOTE_SENT, EMAIL_RECEIVED, FOLLOW_UP_SENT, STATUS_CHANGED, NOTE, JOB_SCHEDULED, PAYMENT_RECEIVED
+  title       String
+  description String?
+  metadata    Json?
+  isAuto      Boolean @default(false) // true = system generated
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([leadId])
+  @@index([createdAt])
+  @@map("timeline_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUDIT LOG
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  action     AuditAction
+  entityType String      // Lead, Quote, Job, Invoice, etc.
+  entityId   String
+  before     Json?
+  after      Json?
+  metadata   Json?
+  ipAddress  String?
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTOMATION RUNS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AutomationRun {
+  id          String   @id @default(cuid())
+  type        String   // FOLLOW_UP_CHECK, GMAIL_SYNC, DAILY_DIGEST, WAVE_SYNC
+  status      String   // RUNNING, COMPLETED, FAILED
+  startedAt   DateTime @default(now())
+  completedAt DateTime?
+  result      Json?
+  error       String?
+  recordsProcessed Int @default(0)
+
+  @@index([type])
+  @@index([startedAt])
+  @@map("automation_runs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEMORY / KNOWLEDGE NOTES
+// ─────────────────────────────────────────────────────────────────────────────
+
+model MemoryNote {
+  id      String  @id @default(cuid())
+  type    String  // LEAD_SUMMARY, FOLLOW_UP_EXAMPLE, BUSINESS_RULE, OUTCOME, AI_FEEDBACK
+  content String
+  tags    String[]
+  outcome String? // WON, LOST, NO_RESPONSE — for tracking what worked
+
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id])
+
+  createdById String?
+  createdBy   User?   @relation(fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([type])
+  @@map("memory_notes")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SETTINGS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Setting {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+
+  @@map("settings")
+}
